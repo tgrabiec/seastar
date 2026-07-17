@@ -24,6 +24,7 @@
 
 #include <seastar/core/future.hh>
 #include <seastar/core/make_task.hh>
+#include <seastar/core/thread_impl.hh>
 #include <seastar/coroutine/exception.hh>
 #include <seastar/util/std-compat.hh>
 
@@ -46,6 +47,43 @@ void free_sized(void* ptr, size_t size);
 namespace seastar {
 
 namespace internal {
+
+inline bool coroutine_block_on_await_in_thread = false;
+inline unsigned coroutine_block_on_await_thread_pool_size = 100;
+inline thread_local bool coroutine_resume_thread_pool_worker = false;
+
+future<> stop_coroutine_resume_thread_pool() noexcept;
+
+inline
+void set_coroutine_block_on_await_in_thread(bool enabled) noexcept {
+    coroutine_block_on_await_in_thread = enabled;
+}
+
+inline
+void set_coroutine_block_on_await_thread_pool_size(unsigned size) noexcept {
+    coroutine_block_on_await_thread_pool_size = size;
+}
+
+inline
+bool should_block_coroutine_on_await_in_thread() noexcept {
+    return coroutine_block_on_await_in_thread && coroutine_resume_thread_pool_worker && thread_impl::get() != nullptr;
+}
+
+void resume_coroutine_in_thread(std::coroutine_handle<> hndl, scheduling_group sg) noexcept;
+
+struct coroutine_initial_awaiter {
+    bool await_ready() const noexcept {
+        return !coroutine_block_on_await_in_thread || thread_impl::get() != nullptr;
+    }
+
+    template<typename Promise>
+    void await_suspend(std::coroutine_handle<Promise> hndl) const noexcept {
+        auto& coroutine = static_cast<task&>(hndl.promise());
+        resume_coroutine_in_thread(hndl, coroutine.group());
+    }
+
+    void await_resume() const noexcept {}
+};
 
 
 inline
@@ -134,7 +172,7 @@ public:
             return _promise.get_future();
         }
 
-        std::suspend_never initial_suspend() noexcept { return { }; }
+        coroutine_initial_awaiter initial_suspend() noexcept { return { }; }
         std::suspend_never final_suspend() noexcept { return { }; }
 
         virtual void run_and_dispose() noexcept override {
@@ -176,7 +214,7 @@ public:
             return _promise.get_future();
         }
 
-        std::suspend_never initial_suspend() noexcept { return { }; }
+        coroutine_initial_awaiter initial_suspend() noexcept { return { }; }
         std::suspend_never final_suspend() noexcept { return { }; }
 
         virtual void run_and_dispose() noexcept override {
@@ -206,13 +244,18 @@ public:
     }
 
     template<typename U>
-    void await_suspend(std::coroutine_handle<U> hndl SEASTAR_COROUTINE_LOC_PARAM) noexcept {
+    bool await_suspend(std::coroutine_handle<U> hndl SEASTAR_COROUTINE_LOC_PARAM) noexcept {
         SEASTAR_COROUTINE_LOC_STORE(hndl.promise());
+        if (should_block_coroutine_on_await_in_thread() && !_future.available()) {
+            _future.wait();
+            return false;
+        }
         if (!CheckPreempt || !_future.available()) {
             _future.set_coroutine(hndl.promise());
         } else {
             schedule(&hndl.promise());
         }
+        return true;
     }
 
     T await_resume() { return _future.get(); }
@@ -232,13 +275,18 @@ public:
     }
 
     template<typename U>
-    void await_suspend(std::coroutine_handle<U> hndl SEASTAR_COROUTINE_LOC_PARAM) noexcept {
+    bool await_suspend(std::coroutine_handle<U> hndl SEASTAR_COROUTINE_LOC_PARAM) noexcept {
         SEASTAR_COROUTINE_LOC_STORE(hndl.promise());
+        if (should_block_coroutine_on_await_in_thread() && !_future.available()) {
+            _future.wait();
+            return false;
+        }
         if (!CheckPreempt || !_future.available()) {
             _future.set_coroutine(hndl.promise());
         } else {
             schedule(&hndl.promise());
         }
+        return true;
     }
 
     void await_resume() { _future.get(); }
@@ -317,4 +365,3 @@ class coroutine_traits<seastar::future<T>, Args...> : public seastar::internal::
 };
 
 } // std
-

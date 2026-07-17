@@ -20,11 +20,22 @@
  */
 
 #include <seastar/core/future.hh>
+#include <seastar/core/circular_buffer.hh>
+#include <seastar/core/coroutine.hh>
+#include <seastar/core/make_task.hh>
 #include <seastar/core/reactor.hh>
+#include <seastar/core/semaphore.hh>
 #include <seastar/core/thread.hh>
+#include <seastar/core/future-util.hh>
 #include <seastar/core/report_exception.hh>
 #include <seastar/util/backtrace.hh>
 #include <seastar/util/assert.hh>
+#include <seastar/util/defer.hh>
+
+#include <coroutine>
+#include <exception>
+#include <memory>
+#include <vector>
 
 namespace seastar {
 
@@ -245,6 +256,70 @@ void reactor::test::with_allow_abandoned_failed_futures(unsigned count, noncopya
 }
 
 namespace {
+class coroutine_resume_thread_pool {
+    circular_buffer<std::coroutine_handle<>> _queue;
+    semaphore _sem{0};
+    std::vector<thread> _threads;
+    bool _stopped = false;
+
+    void worker() noexcept {
+        internal::coroutine_resume_thread_pool_worker = true;
+        auto reset = defer([] noexcept {
+            internal::coroutine_resume_thread_pool_worker = false;
+        });
+        while (true) {
+            _sem.wait().get();
+            if (_stopped && _queue.empty()) {
+                return;
+            }
+            auto hndl = _queue.front();
+            _queue.pop_front();
+            hndl.resume();
+        }
+    }
+
+    void start(scheduling_group sg) {
+        auto n = std::max(1u, internal::coroutine_block_on_await_thread_pool_size);
+        _threads.reserve(n);
+        thread_attributes attr;
+        attr.sched_group = sg;
+        for (auto i = 0u; i != n; ++i) {
+            _threads.emplace_back(attr, [this] {
+                worker();
+            });
+        }
+    }
+
+public:
+    ~coroutine_resume_thread_pool() {
+        SEASTAR_ASSERT(_threads.empty());
+    }
+
+    future<> stop() {
+        if (_threads.empty()) {
+            return make_ready_future<>();
+        }
+        _stopped = true;
+        _sem.signal(_threads.size());
+        return parallel_for_each(_threads, [] (thread& th) {
+            return th.join();
+        }).then([this] {
+            _threads.clear();
+            _stopped = false;
+        });
+    }
+
+    void enqueue(std::coroutine_handle<> hndl, scheduling_group sg) {
+        if (_threads.empty()) {
+            start(sg);
+        }
+        _queue.push_back(hndl);
+        _sem.signal();
+    }
+};
+
+thread_local std::unique_ptr<coroutine_resume_thread_pool> coroutine_resume_pool;
+
 class thread_wake_task final : public task {
     thread_context* _thread;
 public:
@@ -259,6 +334,36 @@ public:
         return _thread->waiting_task();
     }
 };
+
+}
+
+void internal::resume_coroutine_in_thread(std::coroutine_handle<> hndl, scheduling_group sg) noexcept {
+    try {
+        if (!coroutine_resume_pool) {
+            coroutine_resume_pool = std::make_unique<coroutine_resume_thread_pool>();
+            internal::at_exit([] { return internal::stop_coroutine_resume_thread_pool(); });
+        }
+        coroutine_resume_pool->enqueue(hndl, sg);
+    } catch (...) {
+        report_failed_future(std::current_exception());
+        schedule(new lambda_task(sg, [hndl] {
+            hndl.resume();
+        }));
+    }
+}
+
+future<> internal::stop_coroutine_resume_thread_pool() noexcept {
+    if (!coroutine_resume_pool) {
+        return make_ready_future<>();
+    }
+    try {
+        return coroutine_resume_pool->stop().finally([] {
+            coroutine_resume_pool.reset();
+        });
+    } catch (...) {
+        report_failed_future(std::current_exception());
+        return make_ready_future<>();
+    }
 }
 
 void internal::future_base::do_wait() noexcept {

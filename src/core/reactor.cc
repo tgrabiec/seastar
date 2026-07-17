@@ -1649,6 +1649,8 @@ public:
 
 void reactor::configure(const reactor_options& opts) {
     _network_stack_ready = opts.network_stack.get_selected_candidate()(*opts.network_stack.get_selected_candidate_opts());
+    internal::set_coroutine_block_on_await_in_thread(opts.coroutine_block_on_await_in_thread.get_value());
+    internal::set_coroutine_block_on_await_thread_pool_size(opts.coroutine_block_on_await_thread_pool_size.get_value());
 
     auto blocked_time = opts.blocked_reactor_notify_ms.get_value() * 1ms;
     internal::cpu_stall_detector_config csdc;
@@ -4053,6 +4055,10 @@ reactor_options::reactor_options(program_options::option_group* parent_group)
     , blocked_reactor_notify_ms(*this, "blocked-reactor-notify-ms", 25, "threshold in miliseconds over which the reactor is considered blocked if no progress is made")
     , blocked_reactor_reports_per_minute(*this, "blocked-reactor-reports-per-minute", 5, "Maximum number of backtraces reported by stall detector per minute")
     , blocked_reactor_report_format_oneline(*this, "blocked-reactor-report-format-oneline", true, "Print a simplified backtrace on a single line")
+    , coroutine_block_on_await_in_thread(*this, "coroutine-block-on-await-in-thread", false,
+                "Block seastar::thread at coroutine co_await points instead of suspending the coroutine. Debug/testing only")
+    , coroutine_block_on_await_thread_pool_size(*this, "coroutine-block-on-await-thread-pool-size", 100,
+                "Number of Seastar threads used to resume coroutines after their first non-thread suspension point")
     , relaxed_dma(*this, "relaxed-dma", "allow using buffered I/O if DMA is not available (reduces performance)")
     , linux_aio_nowait(*this, "linux-aio-nowait", {},
                 "use the Linux NOWAIT AIO feature, which reduces reactor stalls due to aio (autodetected)")

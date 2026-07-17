@@ -123,6 +123,16 @@ struct reactor_options : public program_options::option_group {
     ///
     /// Default: \p true.
     program_options::value<bool> blocked_reactor_report_format_oneline;
+    /// \brief Block Seastar threads at coroutine co_await points.
+    ///
+    /// This is a debugging/testing aid for getting stackful backtraces from
+    /// coroutine code running inside seastar::thread.
+    program_options::value<bool> coroutine_block_on_await_in_thread;
+    /// \brief Number of Seastar threads used to resume coroutines after their
+    /// first non-thread suspension point.
+    ///
+    /// Default: 100.
+    program_options::value<unsigned> coroutine_block_on_await_thread_pool_size;
     /// \brief Allow using buffered I/O if DMA is not available (reduces performance).
     program_options::value<> relaxed_dma;
     /// \brief Use the Linux NOWAIT AIO feature, which reduces reactor stalls due

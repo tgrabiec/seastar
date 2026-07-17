@@ -41,7 +41,10 @@
 #include <seastar/coroutine/try_future.hh>
 #include <seastar/testing/random.hh>
 #include <seastar/testing/test_case.hh>
+#include <seastar/testing/thread_test_case.hh>
+#include <seastar/util/backtrace.hh>
 #include <seastar/util/defer.hh>
+#include <seastar/util/log.hh>
 #include <seastar/util/later.hh>
 
 #include "conversion_test_types.hh"
@@ -87,6 +90,78 @@ future<int> ready_coroutine() {
     co_return 64;
 }
 
+[[gnu::noinline]] future<> coroutine_block_on_await_inner(future<> fut, bool& after_await) {
+    co_await std::move(fut);
+    after_await = true;
+    seastar::seastar_logger.info("coroutine block-on-await backtrace: {}", seastar::current_backtrace());
+}
+
+[[gnu::noinline]] future<> coroutine_block_on_await_outer(future<> fut, bool& after_await) {
+    co_await coroutine_block_on_await_inner(std::move(fut), after_await);
+}
+
+[[gnu::noinline]] future<> coroutine_pool_takeover_inner(future<> first, future<> second, bool& in_thread, bool& after_second_await) {
+    co_await std::move(first);
+    in_thread = seastar::thread_impl::get() != nullptr;
+    co_await std::move(second);
+    after_second_await = true;
+    seastar::seastar_logger.info("coroutine pool takeover backtrace: {}", seastar::current_backtrace());
+}
+
+[[gnu::noinline]] future<> coroutine_pool_takeover_outer(future<> first, future<> second, bool& in_thread, bool& after_second_await) {
+    co_await coroutine_pool_takeover_inner(std::move(first), std::move(second), in_thread, after_second_await);
+}
+
+future<> coroutine_block_on_await_helpers() {
+    promise<> as_future_pr;
+    auto as_future_fut = as_future_pr.get_future();
+    (void)yield().then([pr = std::move(as_future_pr)] () mutable {
+        pr.set_value();
+    });
+    auto wrapped = co_await coroutine::as_future(std::move(as_future_fut));
+    (void)wrapped.get();
+
+    promise<int> try_future_pr;
+    auto try_future_fut = try_future_pr.get_future();
+    (void)yield().then([pr = std::move(try_future_pr)] () mutable {
+        pr.set_value(42);
+    });
+    BOOST_REQUIRE_EQUAL(co_await coroutine::try_future(std::move(try_future_fut)), 42);
+
+    promise<int> all_pr0;
+    promise<int> all_pr1;
+    auto all_fut0 = all_pr0.get_future();
+    auto all_fut1 = all_pr1.get_future();
+    (void)yield().then([pr0 = std::move(all_pr0), pr1 = std::move(all_pr1)] () mutable {
+        pr0.set_value(1);
+        pr1.set_value(2);
+    });
+    auto [a, b] = co_await coroutine::all([f = std::move(all_fut0)] () mutable { return std::move(f); },
+                                         [f = std::move(all_fut1)] () mutable { return std::move(f); });
+    BOOST_REQUIRE_EQUAL(a + b, 3);
+
+    std::vector<int> values{1, 2, 3};
+    int sum = 0;
+    promise<> pfe_pr;
+    auto pfe_fut = pfe_pr.get_future();
+    bool first = true;
+    (void)yield().then([pr = std::move(pfe_pr)] () mutable {
+        pr.set_value();
+    });
+    co_await coroutine::parallel_for_each(values, [&] (int value) mutable -> future<> {
+        sum += value;
+        if (std::exchange(first, false)) {
+            return std::move(pfe_fut);
+        }
+        return make_ready_future<>();
+    });
+    BOOST_REQUIRE_EQUAL(sum, 6);
+
+    co_await coroutine::maybe_yield();
+    auto prev_sg = co_await coroutine::switch_to(current_scheduling_group());
+    BOOST_REQUIRE(prev_sg == current_scheduling_group());
+}
+
 future<std::tuple<int, double>> tuple_coroutine() {
     co_return std::tuple(1, 2.);
 }
@@ -130,6 +205,89 @@ SEASTAR_TEST_CASE(test_simple_coroutines) {
            co_return v;
         }
     }), 17);
+}
+
+SEASTAR_TEST_CASE(test_coroutine_block_on_await_pool_worker_backtrace) {
+    auto reset = seastar::defer([] noexcept {
+        seastar::internal::set_coroutine_block_on_await_in_thread(false);
+        seastar::internal::set_coroutine_block_on_await_thread_pool_size(100);
+    });
+    seastar::internal::set_coroutine_block_on_await_in_thread(true);
+    seastar::internal::set_coroutine_block_on_await_thread_pool_size(2);
+
+    promise<> pr;
+    auto fut = pr.get_future();
+    bool resolved = false;
+    (void)yield().then([pr = std::move(pr), &resolved] () mutable {
+        resolved = true;
+        pr.set_value();
+    });
+
+    bool after_await = false;
+    co_await coroutine_block_on_await_outer(std::move(fut), after_await);
+    BOOST_REQUIRE(resolved);
+    BOOST_REQUIRE(after_await);
+
+    seastar::internal::set_coroutine_block_on_await_in_thread(false);
+    co_await seastar::internal::stop_coroutine_resume_thread_pool();
+}
+
+SEASTAR_THREAD_TEST_CASE(test_coroutine_block_on_await_does_not_deadlock_ordinary_thread_startup) {
+    auto reset = seastar::defer([] noexcept {
+        seastar::internal::set_coroutine_block_on_await_in_thread(false);
+    });
+    seastar::internal::set_coroutine_block_on_await_in_thread(true);
+
+    promise<> pr;
+    bool after_await = false;
+    auto f = coroutine_block_on_await_outer(pr.get_future(), after_await);
+    BOOST_REQUIRE(!after_await);
+    pr.set_value();
+    f.get();
+    BOOST_REQUIRE(after_await);
+}
+
+SEASTAR_TEST_CASE(test_coroutine_block_on_await_thread_pool_takeover_backtrace) {
+    auto reset = seastar::defer([] noexcept {
+        seastar::internal::set_coroutine_block_on_await_in_thread(false);
+        seastar::internal::set_coroutine_block_on_await_thread_pool_size(100);
+    });
+    seastar::internal::set_coroutine_block_on_await_in_thread(true);
+    seastar::internal::set_coroutine_block_on_await_thread_pool_size(2);
+
+    promise<> first;
+    promise<> second;
+    auto first_fut = first.get_future();
+    auto second_fut = second.get_future();
+
+    (void)yield().then([first = std::move(first)] () mutable {
+        first.set_value();
+    }).then([second = std::move(second)] () mutable {
+        second.set_value();
+    });
+
+    bool in_thread = false;
+    bool after_second_await = false;
+    co_await coroutine_pool_takeover_outer(std::move(first_fut), std::move(second_fut), in_thread, after_second_await);
+    BOOST_REQUIRE(in_thread);
+    BOOST_REQUIRE(after_second_await);
+
+    seastar::internal::set_coroutine_block_on_await_in_thread(false);
+    co_await seastar::internal::stop_coroutine_resume_thread_pool();
+}
+
+SEASTAR_TEST_CASE(test_coroutine_block_on_await_helpers_in_pool_worker) {
+    auto reset = seastar::defer([] noexcept {
+        seastar::internal::set_coroutine_block_on_await_in_thread(false);
+        seastar::internal::set_coroutine_block_on_await_thread_pool_size(100);
+    });
+    seastar::internal::set_coroutine_block_on_await_in_thread(true);
+    seastar::internal::set_coroutine_block_on_await_thread_pool_size(2);
+
+    co_await coroutine_block_on_await_helpers();
+
+    seastar::internal::set_coroutine_block_on_await_in_thread(false);
+    co_await seastar::internal::stop_coroutine_resume_thread_pool();
 }
 
 SEASTAR_TEST_CASE(test_abandond_coroutine) {

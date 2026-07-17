@@ -70,12 +70,16 @@ public:
     }
 
     template<typename T>
-    void await_suspend(std::coroutine_handle<T> hndl SEASTAR_COROUTINE_LOC_PARAM) noexcept {
+    bool await_suspend(std::coroutine_handle<T> hndl SEASTAR_COROUTINE_LOC_PARAM) noexcept {
         SEASTAR_COROUTINE_LOC_STORE(hndl.promise());
         auto& t = hndl.promise();
         t.set_scheduling_group(_switch_to_sg);
+        if (seastar::internal::should_block_coroutine_on_await_in_thread()) {
+            return false;
+        }
         _task = &t;
         schedule(_task);
+        return true;
     }
 
     scheduling_group await_resume() {

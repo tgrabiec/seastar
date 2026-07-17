@@ -24,6 +24,7 @@
 #include <concepts>
 #include <type_traits>
 #include <seastar/core/coroutine.hh>
+#include <seastar/core/thread.hh>
 
 namespace seastar::coroutine {
 
@@ -35,9 +36,14 @@ struct maybe_yield_awaiter final {
     }
 
     template <typename T>
-    void await_suspend(std::coroutine_handle<T> h SEASTAR_COROUTINE_LOC_PARAM) noexcept {
+    bool await_suspend(std::coroutine_handle<T> h SEASTAR_COROUTINE_LOC_PARAM) noexcept {
         SEASTAR_COROUTINE_LOC_STORE(h.promise());
+        if (seastar::internal::should_block_coroutine_on_await_in_thread()) {
+            seastar::thread::yield();
+            return false;
+        }
         schedule(&h.promise());
+        return true;
     }
 
     void await_resume() {

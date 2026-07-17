@@ -162,10 +162,17 @@ private:
             }, state._futures);
         }
         template <typename U>
-        void await_suspend(std::coroutine_handle<U> h SEASTAR_COROUTINE_LOC_PARAM) {
+        bool await_suspend(std::coroutine_handle<U> h SEASTAR_COROUTINE_LOC_PARAM) {
             SEASTAR_COROUTINE_LOC_STORE(h.promise());
+            if (seastar::internal::should_block_coroutine_on_await_in_thread()) {
+                std::apply([] (Futures&... futures) {
+                    (void)(..., (futures.available() ? void() : futures.wait()));
+                }, state._futures);
+                return false;
+            }
             when_ready = h;
             process<0>();
+            return true;
         }
         value_tuple await_resume() {
             std::apply([] (Futures&... futures) {

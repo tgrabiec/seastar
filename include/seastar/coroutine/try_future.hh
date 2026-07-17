@@ -59,16 +59,22 @@ public:
     }
 
     template<typename U>
-    void await_suspend(std::coroutine_handle<U> hndl) noexcept {
+    bool await_suspend(std::coroutine_handle<U> hndl) noexcept {
         _resume_or_destroy = try_future_resume_or_destroy_coroutine<T, U>;
         _coroutine_task = &hndl.promise();
         _waiting_task = hndl.promise().waiting_task();
+
+        if (seastar::internal::should_block_coroutine_on_await_in_thread() && !_future.available()) {
+            _future.wait();
+            return false;
+        }
 
         if (_future.available()) {
             execute_involving_handle_destruction_in_await_suspend(this);
         } else {
             _future.set_coroutine(*this);
         }
+        return true;
     }
 
     T await_resume() {

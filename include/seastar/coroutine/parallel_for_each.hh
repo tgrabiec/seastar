@@ -152,11 +152,18 @@ public:
     }
 
     template<typename T>
-    void await_suspend(std::coroutine_handle<T> h SEASTAR_COROUTINE_LOC_PARAM) noexcept {
+    bool await_suspend(std::coroutine_handle<T> h SEASTAR_COROUTINE_LOC_PARAM) noexcept {
         SEASTAR_COROUTINE_LOC_STORE(h.promise());
+        if (seastar::internal::should_block_coroutine_on_await_in_thread()) {
+            while (!consume_next()) {
+                _futures.back().wait();
+            }
+            return false;
+        }
         _when_ready = h;
         _waiting_task = &h.promise();
         resume_or_set_callback();
+        return true;
     }
 
     void await_resume() const {
