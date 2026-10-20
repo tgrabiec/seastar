@@ -25,12 +25,15 @@
 #include <seastar/core/do_with.hh>
 #include <seastar/core/lowres_clock.hh>
 #include <seastar/core/sleep.hh>
+#include <seastar/core/smp.hh>
 #include <seastar/core/loop.hh>
 #include <seastar/util/later.hh>
 
 #include <ctime>
 
+#include <atomic>
 #include <chrono>
+#include <optional>
 #include <thread>
 
 using namespace seastar;
@@ -139,4 +142,32 @@ SEASTAR_TEST_CASE(system_clock_dynamic) {
             return make_ready_future<>();
         });
     });
+}
+
+//
+// Verify that forward_jump() moves the clock on all shards and expires the lowres timers which become due
+// before it resolves.
+//
+SEASTAR_TEST_CASE(forward_jump_expires_timers) {
+    using namespace std::chrono_literals;
+    auto const jump = std::chrono::duration_cast<lowres_clock::duration>(1h);
+    auto const deadline = lowres_clock::now() + jump;
+    static std::atomic<unsigned> fired;
+    static thread_local std::optional<timer<lowres_clock>> t;
+
+    fired = 0;
+    co_await smp::invoke_on_all([deadline] {
+        t.emplace([] { ++fired; });
+        t->arm(deadline);
+    });
+
+    co_await lowres_clock::forward_jump(jump);
+    BOOST_REQUIRE_EQUAL(fired.load(), smp::count);
+    co_await smp::invoke_on_all([] { t.reset(); });
+}
+
+SEASTAR_TEST_CASE(forward_jump_rejects_backward_jump) {
+    auto const before = lowres_clock::now();
+    BOOST_REQUIRE_THROW(co_await lowres_clock::forward_jump(-std::chrono::duration_cast<lowres_clock::duration>(std::chrono::seconds(1))), std::invalid_argument);
+    BOOST_REQUIRE(lowres_clock::now() >= before);
 }
