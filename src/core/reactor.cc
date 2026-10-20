@@ -654,9 +654,20 @@ bool is_abort_on_ebadf_enabled() {
     return abort_on_ebadf.load();
 }
 
+std::atomic<lowres_clock::rep> lowres_clock::_offset{0};
+
 void lowres_clock::update() noexcept {
-    lowres_clock::_now = lowres_clock::time_point(std::chrono::steady_clock::now().time_since_epoch());
+    lowres_clock::_now = lowres_clock::time_point(std::chrono::steady_clock::now().time_since_epoch() + duration(_offset.load(std::memory_order_relaxed)));
     lowres_system_clock::_now = lowres_system_clock::time_point(std::chrono::system_clock::now().time_since_epoch());
+}
+
+future<> lowres_clock::forward_jump(duration d) {
+    if (d < duration::zero()) {
+        return make_exception_future<>(std::invalid_argument(fmt::format("lowres_clock cannot jump backward by {}ns", -std::chrono::duration_cast<std::chrono::nanoseconds>(d).count())));
+    }
+    _offset.fetch_add(d.count(), std::memory_order_relaxed);
+    // Wakes up idle shards, whose pollers then expire the due timers.
+    return smp::invoke_on_all([] { update(); });
 }
 
 template <typename Clock>

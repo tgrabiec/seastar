@@ -23,6 +23,8 @@
 
 #include <seastar/core/timer.hh>
 
+#include <atomic>
+
 #include <chrono>
 
 namespace seastar {
@@ -62,6 +64,8 @@ private:
     // Use inline variable to prevent the compiler from introducing an initialization guard
     inline static thread_local time_point _now;
 #endif
+    // Added to steady_clock::now() on all shards. Only grows, see forward_jump().
+    static std::atomic<rep> _offset;
 public:
     ///
     /// \note Outside of a Seastar application, the result is undefined.
@@ -71,6 +75,14 @@ public:
     }
 
     static void update() noexcept;
+
+    /// \brief Moves the clock forward by \c d on all shards.
+    ///
+    /// Lowres timers which become due expire, as if \c d passed. Meant for tests
+    /// which exercise timeouts without waiting for them.
+    ///
+    /// \param d non-negative, so that the clock stays monotonic
+    static future<> forward_jump(duration d);
 };
 
 ///

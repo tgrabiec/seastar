@@ -25,6 +25,8 @@
 #include <seastar/core/do_with.hh>
 #include <seastar/core/lowres_clock.hh>
 #include <seastar/core/sleep.hh>
+#include <seastar/core/smp.hh>
+#include <seastar/core/with_timeout.hh>
 #include <seastar/core/loop.hh>
 #include <seastar/util/later.hh>
 
@@ -139,4 +141,29 @@ SEASTAR_TEST_CASE(system_clock_dynamic) {
             return make_ready_future<>();
         });
     });
+}
+
+//
+// Verify that forward_jump() moves the clock on all shards and expires the lowres timers which become due.
+//
+SEASTAR_TEST_CASE(forward_jump_expires_timers) {
+    using namespace std::chrono_literals;
+    auto const jump = std::chrono::duration_cast<lowres_clock::duration>(1h);
+    auto const deadline = lowres_clock::now() + jump;
+
+    auto timers = smp::invoke_on_all([deadline] () -> future<> {
+        promise<> p;
+        timer<lowres_clock> t([&p] { p.set_value(); });
+        t.arm(deadline);
+        co_await p.get_future();
+    });
+
+    co_await lowres_clock::forward_jump(jump);
+    co_await with_timeout(std::chrono::steady_clock::now() + 30s, std::move(timers));
+}
+
+SEASTAR_TEST_CASE(forward_jump_rejects_backward_jump) {
+    auto const before = lowres_clock::now();
+    BOOST_REQUIRE_THROW(co_await lowres_clock::forward_jump(-std::chrono::duration_cast<lowres_clock::duration>(std::chrono::seconds(1))), std::invalid_argument);
+    BOOST_REQUIRE(lowres_clock::now() >= before);
 }
