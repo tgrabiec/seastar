@@ -53,6 +53,8 @@ class cpu_stall_detector {
 protected:
     std::atomic<uint64_t> _last_tasks_processed_seen{};
     std::atomic<uint64_t> _stall_detector_missed_ticks = { 0 };
+    // Written from the signal handler, read by the reactor thread.
+    std::atomic<uint64_t> _stalls_detected{};
     unsigned _reported = 0;
     unsigned _total_reported = 0;
     unsigned _max_reports_per_minute;
@@ -88,6 +90,11 @@ public:
     void update_config(cpu_stall_detector_config cfg);
     cpu_stall_detector_config get_config() const;
     void on_signal();
+    // Counts every detected stall, including ones whose report was
+    // suppressed by rate limiting.
+    uint64_t stalls_detected() const noexcept {
+        return _stalls_detected.load(std::memory_order_relaxed);
+    }
     virtual void start_sleep() = 0;
     void end_sleep();
 };

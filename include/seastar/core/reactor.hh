@@ -767,6 +767,13 @@ public:
     void set_bypass_fsync(bool value);
     void update_blocked_reactor_notify_ms(std::chrono::milliseconds ms);
     std::chrono::milliseconds get_blocked_reactor_notify_ms() const;
+    /// Returns the number of reactor stalls the CPU stall detector detected
+    /// on this shard so far, including the ones whose report was suppressed.
+    ///
+    /// The counter advances from the signal handler which detects the stall,
+    /// so code running inside a stall can compare two readings to learn
+    /// that the stall detector fired in between.
+    uint64_t stalls_detected() const noexcept;
 
     class test {
     public:

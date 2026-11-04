@@ -1289,6 +1289,7 @@ void cpu_stall_detector::on_signal() {
             return;
         }
         // no task was processed - report unless supressed
+        _stalls_detected.fetch_add(1, std::memory_order_relaxed);
         maybe_report();
         _report_at <<= 1;
     } else {
@@ -1557,6 +1558,11 @@ std::chrono::milliseconds
 reactor::get_blocked_reactor_notify_ms() const {
     auto d = _cpu_stall_detector->get_config().threshold;
     return std::chrono::duration_cast<std::chrono::milliseconds>(d);
+}
+
+uint64_t
+reactor::stalls_detected() const noexcept {
+    return _cpu_stall_detector->stalls_detected();
 }
 
 void
