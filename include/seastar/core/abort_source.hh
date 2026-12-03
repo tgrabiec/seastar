@@ -122,14 +122,31 @@ public:
 private:
     using subscription_list_type = bi::list<subscription, bi::constant_time_size<false>>;
     subscription_list_type _subscriptions;
-    std::exception_ptr _ex;
+    // Null after an abort without an exception until materialize_ex() fills
+    // it with get_default_exception().
+    mutable std::exception_ptr _ex;
+    bool _aborted = false;
+
+    void materialize_ex() const noexcept {
+        if (_aborted && !_ex) {
+            _ex = get_default_exception();
+            SEASTAR_ASSERT(_ex);
+        }
+    }
 
     void do_request_abort(std::optional<std::exception_ptr> ex) noexcept {
-        if (_ex) {
+        if (std::exchange(_aborted, true)) {
             return;
         }
-        _ex = ex.value_or(get_default_exception());
-        SEASTAR_ASSERT(_ex);
+        if (ex) {
+            SEASTAR_ASSERT(*ex);
+            if (_subscriptions.empty()) {
+                _ex = std::move(*ex);
+            } else {
+                // Subscribers receive ex, so keep it.
+                _ex = *ex;
+            }
+        }
         auto subs = std::move(_subscriptions);
         while (!subs.empty()) {
             subscription& s = subs.front();
@@ -195,19 +212,20 @@ public:
 
     /// Returns whether an abort has been requested.
     bool abort_requested() const noexcept {
-        return bool(_ex);
+        return _aborted;
     }
 
 
     /// Throws a \ref abort_requested_exception if cancellation has been requested.
     void check() const {
         if (abort_requested()) {
-            std::rethrow_exception(_ex);
+            std::rethrow_exception(abort_requested_exception_ptr());
         }
     }
 
     /// Returns an exception with which an abort was requested.
     const std::exception_ptr& abort_requested_exception_ptr() const noexcept {
+        materialize_ex();
         return _ex;
     }
 
@@ -219,6 +237,10 @@ public:
     /// it by identity to tell whether an abort used the default exception or a
     /// caller-supplied one. Overrides should preserve this property by likewise
     /// returning a stable object.
+    ///
+    /// After \ref request_abort(), the abort source calls this at most once,
+    /// on the first \ref check() or \ref abort_requested_exception_ptr(),
+    /// and never if neither is called.
     virtual std::exception_ptr get_default_exception() const noexcept {
         static const thread_local std::exception_ptr ex = make_exception_ptr(abort_requested_exception());
         return ex;
